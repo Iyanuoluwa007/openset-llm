@@ -18,13 +18,19 @@
 # 11. 0010-*.patch: resume for `serve --multi`: LLAMA_RESUME_PREFIX_ONLY=1 with --ctx-checkpoints 0 uses the prefix states
 #    on disk without a checkpoint in RAM (unset = 0007's resume logic); and state files are sealed with a trailer, so a
 #    file cut short on disk is written again instead of aborting the server.
+# 12. 0011-*.patch: Apple Silicon fixes: the X1 draft head is allocated in the output weights' buffer type (on Metal it ran
+#    on the CPU), and resume's binary fingerprint uses _NSGetExecutablePath on macOS (/proc/self/exe is Linux only).
+# 13. 0012-*.patch: Metal multi-column PTQ1_0 mat-vec (speculation verify batches, GGML_METAL_PTQ1_MULTICOL=1): rows per
+#    simdgroup chosen per column count (6 for 2-3 columns, 4 for 4; GGML_METAL_PTQ1_MC_NR0 / _MC_NSG override), and the
+#    qh trit's 3^n kept in one register instead of one per column. M2: 2 / 3 / 4 columns at 10.9 / 12.3 / 11.4 tok/s.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 src=${1:?usage: apply.sh <llama.cpp checkout>}
 cp "$here"/../kernels/ptq1-common.h "$here"/../kernels/ptq1-drop.h "$here"/../kernels/ptq1-fast.inc "$here"/../kernels/ptq1-panel.inc \
    "$here"/../kernels/ptq1-vbmi.inc "$here"/../kernels/ptq1-avx2.inc "$here"/../kernels/x1-q4k.inc "$here"/../kernels/attn-fast.inc "$here"/../kernels/kvq.h "$src/ggml/src/ggml-cpu/"
 git -C "$src" checkout -q -- ggml/src/ggml-cpu/ggml-cpu.c ggml/src/ggml-cpu/ops.cpp src/models/qwen35.cpp \
-   src/llama-context.cpp tools/server/server-context.cpp common/chat.h common/common.h common/arg.cpp ggml/include/ggml.h ggml/src/ggml.c
+   src/llama-context.cpp tools/server/server-context.cpp common/chat.h common/common.h common/arg.cpp ggml/include/ggml.h ggml/src/ggml.c \
+   ggml/src/ggml-metal/ggml-metal-device.cpp ggml/src/ggml-metal/kernels/mul_mv.metal
 for p in "$here"/0*.patch; do
   git -C "$src" apply "$p"
   echo "applied: $(basename "$p")"
