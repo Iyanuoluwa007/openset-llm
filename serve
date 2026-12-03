@@ -20,14 +20,23 @@
 #   ./serve --spec-adapt          # EXPERIMENTAL: adaptive draft depth (--spec-depth N; default 3, 5 on >= 12 GB RAM)
 #   ./serve -- <extra llama-server flags>
 #
-# Defaults are the fastest settings.
+# Defaults are the fastest settings. On a Mac (Apple Silicon) the model runs on the GPU (Metal) and speculation drafts
+# 2 tokens ahead; --kv8 / --kv6 / --kv5, --fl128 and --multi are CPU-engine features and are not available there.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${OPENSET_LLM_HOME:-$HOME/.openset-llm}
-HOST=127.0.0.1; PORT=8080; CTX=; THREADS=$(nproc); SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1
+OS=$(uname -s)
+if [ "$OS" = Darwin ]; then
+  # Metal does the matrix work; the CPU threads only run the few ops left on the host: the performance cores suffice
+  THREADS=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.ncpu)
+else
+  THREADS=$(nproc)
+fi
+HOST=127.0.0.1; PORT=8080; CTX=; SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1
 while [ $# -gt 0 ]; do
+  # (a separate case, not ;;& fall-through: macOS ships bash 3.2)
+  case $1 in --host|--port|--ctx|--threads|--multi|--spec-depth) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;; esac
   case $1 in
-    --host|--port|--ctx|--threads|--multi|--spec-depth) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;;&
     --host) HOST=$2; shift ;;
     --port) PORT=$2; shift ;;
     --ctx) CTX=$2; shift ;;
@@ -72,6 +81,11 @@ for numeric_name in PORT THREADS CTX MULTI DEPTH; do
   printf -v "$numeric_name" '%s' "$numeric_value"
 done
 CKPT=1; RESUME_MODE=full
+if [ "$OS" = Darwin ]; then
+  [ "$KV8" = 1 ] || [ "$KVQ" != 0 ] && { echo "--kv8 / --kv6 / --kv5 are CPU-engine caches; Metal does not read them. Its own int8 cache: ./serve -- -ctk q8_0 -ctv q8_0" >&2; exit 2; }
+  [ "$MULTI" -ge 2 ] && { echo "--multi is not available on a Mac yet (its batching is a CPU-engine feature, not measured on Metal)" >&2; exit 2; }
+  [ "$FL128" = 1 ] && { echo "--fl128 is a CPU-engine kernel; it does nothing on a Mac" >&2; exit 2; }
+fi
 if [ "$MULTI" -ge 2 ]; then
   # X2: N streams share each pass over the weights. --ctx is per stream here. Speculation is off (X1/MTP + X2 is untested).
   [ "$MULTI" -gt 8 ] && { echo "--multi: at most 8 streams" >&2; exit 2; }
@@ -95,7 +109,7 @@ if [ "$MULTI" -ge 2 ]; then
   fi
 else
   NP=1; CTX=${CTX:-4096}; CTX_TOTAL=$CTX
-  if [ "$CTX" -gt 8192 ] && [ "$KV8" = 0 ] && [ "$KVQ" = 0 ]; then
+  if [ "$CTX" -gt 8192 ] && [ "$KV8" = 0 ] && [ "$KVQ" = 0 ] && [ "$OS" != Darwin ]; then   # a Mac has 16 GB or more
     echo "warning: --ctx $CTX > 8192. On an 8 GB machine the KV cache and recurrent-state checkpoints can push the" >&2
     echo "         server past RAM; 8192 is the measured-safe limit there (--kv8, --kv6 or --kv5 go further)." >&2
   fi
@@ -103,14 +117,19 @@ fi
 args=(-m "$MODEL" -t "$THREADS" -c "$CTX_TOTAL" -ub 256 -np "$NP"
       --cache-ram 0 --ctx-checkpoints "$CKPT"   # the default 8 GiB host prompt cache would OOM an 8 GB box
       --reasoning "$THINK" --host "$HOST" --port "$PORT")
+[ "$OS" = Darwin ] && args+=(-ngl 99)   # every layer on the GPU (Metal)
 [ "$WEBUI" = 0 ] && args+=(--no-webui)
 ALIAS=openset-llm   # the model id the API reports (instead of the model file's path); your own --alias after -- wins
-for a in "${EXTRA[@]}"; do case $a in -a|--alias) ALIAS= ;; esac; done
+for a in ${EXTRA[@]+"${EXTRA[@]}"}; do case $a in -a|--alias) ALIAS= ;; esac; done
 [ -n "$ALIAS" ] && args+=(--alias "$ALIAS")
 SPECNAME=off
 # RAM for the guard rails below: MemTotal, or the container's memory limit when that is lower (Docker and other container hosts
 # report the host's MemTotal; install.sh already checks the cgroup the same way)
-MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+if [ "$OS" = Darwin ]; then
+  MEM_KB=$(( $(sysctl -n hw.memsize) / 1024 ))
+else
+  MEM_KB=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+fi
 if [ -r /sys/fs/cgroup/memory.max ] && [ "$(cat /sys/fs/cgroup/memory.max)" != max ]; then
   lim_kb=$(( $(cat /sys/fs/cgroup/memory.max) / 1024 )); [ "$lim_kb" -lt "$MEM_KB" ] && MEM_KB=$lim_kb
 fi
@@ -129,7 +148,19 @@ fi
 # 1.2-1.4x plain decoding on code, JSON, maths and tool calls, 0.9-1.0x on prose, translation and summaries (3 tokens
 # ahead: 0.8-0.85x there). So it stays off unless --spec asks for it, and --spec drafts 2 tokens ahead on these CPUs.
 # With AVX-512 VNNI but no VBMI it still helps (7.8 vs 6.6 tok/s), so it stays on.
-if [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ]; then
+# Apple Silicon (Metal, patch 0012): checking a draft goes through the multi-column ternary kernel, where 3 tokens cost
+# 1.7x and 4 tokens 2.4x a single token on an M2. Measured 2026-11-28 on an M2 / 16 GB (12 prompts x 128 tokens):
+# plain 6.83 tok/s, drafting 2 ahead 10.37 (1.48x per-prompt median), 3 ahead 8.72. So 2 ahead is the default there.
+# The X1 draft head does not engage on Metal yet, so X1 stays off.
+if [ "$OS" = Darwin ]; then
+  if [ "$SPEC" = 1 ]; then
+    export GGML_METAL_PTQ1_MULTICOL=${GGML_METAL_PTQ1_MULTICOL:-1}
+    [ -z "$DEPTH" ] && [ "$ADAPT" = 0 ] && DEPTH=2
+    # the multi-column kernel covers checks of up to 4 tokens (3 ahead); deeper drafts fall back to a 5x slower kernel
+    [ "$ADAPT" = 1 ] && [ -z "$DEPTH" ] && DEPTH=3
+  fi
+  X1=0
+elif [ "$SPEC" = 1 ] && [ "$MULTI" -lt 2 ]; then
   case " $(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null | cut -d: -f2) " in
     *" avx512_vnni "*) ;;
     *) if [ "$SPEC_FORCE" = 0 ]; then
@@ -183,6 +214,7 @@ if [ "$SPEC" = 1 ]; then
     args+=(--spec-type draft-mtp --spec-draft-n-max "$DEPTH"); SPECNAME="adaptive"
   else
     args+=(--spec-type draft-mtp --spec-draft-n-max "${DEPTH:-3}"); SPECNAME="on (lower-memory mode)"
+    [ "$OS" = Darwin ] && SPECNAME="on (Metal, $DEPTH ahead)"
   fi
   if [ "$X1" = 1 ] && [ "$CTX" -gt 4096 ] && [ "$mem_kb" -lt 12000000 ]; then
     # X1 holds ~0.2 GB more (draft panels + 65k head); at 4k context an 8 GB box keeps ~0.13 GB free, at 8k it would not
@@ -208,4 +240,4 @@ export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 SHOW=$HOST; [ "$HOST" = 0.0.0.0 ] && SHOW=127.0.0.1
 [ "$WEBUI" = 1 ] && echo "chat: open http://$SHOW:$PORT in a browser (the page answers once the model has loaded)" >&2
 echo "serving on http://$HOST:$PORT/v1 (speculation: $SPECNAME, streams: $NP, ctx: $CTX_TOTAL, thinking: $THINK, resume: $([ "$RESUME" = 0 ] && echo off || { [ "$RESUME_MODE" = prefix ] && echo "on (shared prefix)" || echo on; }))" >&2
-exec "$BIN/llama-server" "${args[@]}" "${EXTRA[@]}"
+exec "$BIN/llama-server" "${args[@]}" ${EXTRA[@]+"${EXTRA[@]}"}   # (empty arrays under set -u: bash 3.2)
