@@ -4,6 +4,39 @@ All notable changes to openset-llm. Dates are YYYY-MM-DD.
 
 ## Unreleased
 
+Macs with Apple Silicon: the model runs on the GPU through Metal, with speculative decoding on.
+
+Added
+
+- macOS on Apple Silicon (16 GB or more): `./install.sh` builds the fork and patches with Metal, `./serve` puts every
+  layer on the GPU and drafts 2 tokens ahead, and `./start` opens the chat page with `open`. Measured on an M2 /
+  16 GB: 10.37 tok/s with speculation, 6.83 tok/s plain decoding (1.48× per-prompt median, 12 prompts). Intel Macs,
+  Macs under 16 GB, `--portable`, `--prebuilt` and `--bin-url` are refused with a reason; `--kv8` / `--kv6` /
+  `--kv5`, `--fl128` and `--multi` are CPU-engine features and are refused on a Mac.
+- Patch 0012: the fork's multi-column Metal kernel for the ternary weights, which checks speculative drafts, picks
+  its rows per SIMD group by column count (4–7 % faster 2- and 3-token checks on an M2). It is used only when
+  `GGML_METAL_PTQ1_MULTICOL=1`, which `serve` sets on a Mac: without it a 2-token check runs at 2.94 tok/s on an M2
+  instead of 10.9, and speculation is slower than plain decoding.
+- Patch 0011: on macOS, resume fingerprints the engine binary through `_NSGetExecutablePath`, so a rebuilt engine
+  does not load prefix states an older one wrote.
+- `tests/test_macos_paths.py`: the Mac branches of `install.sh --check` and `serve`, run on Linux CI with a fake
+  `uname` and `sysctl`.
+
+Changed
+
+- `install.sh`, `serve` and `start` run under the bash 3.2 that macOS ships (no `;;&`; empty arrays are safe under
+  `set -u`).
+- `bench/quick.sh` reports the chip, cores and memory on a Mac.
+- New patches, so the next `./install.sh` rebuilds the engine once. On Linux the engine behaves as before: both
+  patches only change macOS and Metal code.
+
+Fixed
+
+- `bench/quick.sh` read the server mode from the last `(` of the "serving on" line, so `resume: on (shared prefix)`
+  came out as `shared prefix)`.
+- `scripts/smoke-test.sh` timed the completion with `date +%s%3N`, which macOS's `date` does not support; it now uses
+  Python's clock.
+
 ## 0.3.3 (2026-11-27)
 
 Install without a compiler: releases now carry a prebuilt engine.
