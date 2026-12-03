@@ -13,7 +13,7 @@
 
 <p align="center">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-blue">
-  <img alt="Platform: Linux x86-64, AVX-512 or AVX2" src="https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20AVX--512%20or%20AVX2-lightgrey">
+  <img alt="Platform: Linux x86-64, AVX-512 or AVX2; macOS on Apple Silicon" src="https://img.shields.io/badge/platform-Linux%20x86--64%20%C2%B7%20AVX--512%20or%20AVX2%20%C2%B7%20macOS%20Apple%20Silicon-lightgrey">
   <img alt="API: OpenAI-compatible" src="https://img.shields.io/badge/API-OpenAI--compatible-brightgreen">
   <img alt="GPU: none" src="https://img.shields.io/badge/GPU-none-black">
   <img alt="RAM: 8 GB" src="https://img.shields.io/badge/RAM-8%20GB-black">
@@ -27,7 +27,7 @@
 git clone https://github.com/opensetlabs/openset-llm && cd openset-llm && ./start
 ```
 
-<p align="center"><sub>Linux (or WSL2), an x86-64 CPU with AVX-512 (fastest) or AVX2, 8 GB of RAM. The first run builds the engine and downloads the model (~7.3 GB), then opens a chat page. <a href="#quick-start">Details</a></sub></p>
+<p align="center"><sub>Linux (or WSL2), an x86-64 CPU with AVX-512 (fastest) or AVX2, 8 GB of RAM; or a Mac with Apple Silicon and 16 GB. The first run builds the engine and downloads the model (~7.3 GB), then opens a chat page. <a href="#quick-start">Details</a></sub></p>
 
 An LLM is not a sealed box. It is a stack of parts you can rewrite: matmul kernels, decoding, attention, caches. People
 already rewire single neurons to change what a model does; we rewired the machinery underneath to change where it runs.
@@ -54,7 +54,8 @@ The race above in full: [▶ 45 s video](demo/race.mp4).
 
 openset-llm is an inference engine for ordinary CPUs; more models and more hardware will follow. Today it runs
 Qwen3.8-27B, as PrismML's ternary [Bonsai-2-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf)
-(5.95 GB), on x86 CPUs: fastest with AVX-512, and on our 256-bit kernels where the CPU only has AVX2. It is a set of new kernels and runtime patches on PrismML's llama.cpp fork, and it
+(5.95 GB), on x86 CPUs: fastest with AVX-512, and on our 256-bit kernels where the CPU only has AVX2. On Apple
+Silicon Macs it runs on the GPU through Metal ([Mac](#mac)). It is a set of new kernels and runtime patches on PrismML's llama.cpp fork, and it
 serves an OpenAI-compatible API, so the clients and agents you already use work unchanged.
 
 ## Quick start
@@ -65,6 +66,9 @@ processor. The speeds on this page need AVX-512: Intel Xeon Ice Lake or newer, o
 but no AVX-512 (Intel Core 12th gen and newer, older Core, AMD Zen 1 to 3) runs on our 256-bit kernels
 ([what was measured, and how to run it](#cpus-without-avx-512)). It builds from source, so it needs git, cmake and
 a C++ compiler; on Ubuntu or Debian: `sudo apt install -y build-essential cmake git`.
+
+**On a Mac** with Apple Silicon (M1 or newer) and 16 GB of memory, the same two commands work: the engine is built
+for the GPU (Metal) instead. It needs the Xcode Command Line Tools (`xcode-select --install`); see [Mac](#mac).
 
 ```sh
 git clone https://github.com/opensetlabs/openset-llm && cd openset-llm
@@ -233,7 +237,7 @@ AVX-VNNI where the CPU has it); one without AVX2 still runs, on the fork's own k
 | Intel Core 12th gen and newer (Alder / Raptor / Meteor / Arrow Lake) | AVX2 + AVX-VNNI | 256-bit kernels, VNNI dot product | not measured on such a CPU; the kernels were checked bit-exact, and the engine gave the same reply, under an emulated Alder Lake |
 | Intel Core before 12th gen without AVX-512, AMD Zen 1 to 3 (Ryzen 1000–5000, EPYC 7001–7003) | AVX2 | 256-bit kernels | **measured on Ice Lake server VMs with AVX-512 disabled** ([table](#cpus-without-avx-512)): 6.1–7.7 tok/s plain decoding, 3.5× the fork's own kernel on the same box, 0.7× of the AVX-512 path |
 | ARM64 Linux (Graviton, Ampere, Raspberry Pi 5) | NEON | fallback: fork's kernel | builds; untested |
-| Apple Silicon | — | not supported by `install.sh`: use PrismML's Metal build | — |
+| Apple Silicon (macOS, 16 GB+) | GPU: Metal | Metal build; speculation through our multi-token kernel | **M2 measured** (16 GB, 12 prompts, 2026-11-28): `./serve` 10.4 tok/s, plain decoding 6.8 ([Mac](#mac)) |
 
 ### CPUs without AVX-512
 
@@ -448,9 +452,31 @@ memory=10GB
 Then, in the Ubuntu shell, run the Linux one-liner above. Clone into your Linux home (`~`), not `/mnt/c`: reading the
 model through `/mnt/c` is much slower. Most laptop CPUs (Intel 12th gen and newer) have no AVX-512 and get the 256-bit kernels.
 
-**Mac.** Our kernels are x86 only (AVX-512 and AVX2). On Apple Silicon, use PrismML's own build of their fork with Metal
-([PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp)), which is much faster there than any CPU path.
-Intel Macs are not supported by `install.sh`.
+<a name="mac"></a>**Mac (Apple Silicon).** Needs an M1 or newer, 16 GB of memory, ~15 GB free disk while installing,
+and the Xcode Command Line Tools (`xcode-select --install`; they include git and the compiler). Without cmake
+installed, `install.sh` fetches it into a private Python environment. The macOS `bash` is fine.
+
+```sh
+git clone https://github.com/opensetlabs/openset-llm && cd openset-llm && ./install.sh && ./serve
+```
+
+On a Mac the model runs on the GPU through Metal, not on the x86 kernels above. `install.sh` builds the same fork and
+patches with Metal on, and `serve` puts every layer on the GPU and drafts 2 tokens ahead. Checking those drafts goes
+through a multi-token Metal kernel for the ternary weights (patch 0012), so speculation pays off there too.
+
+| M2, 16 GB (12 prompts × 128 tokens, greedy, 2026-11-28) | decode tok/s, median [min–max] |
+|---|---|
+| `./serve` (speculation, 2 tokens ahead) | 10.37 [7.52–11.04]: 1.48× plain decoding, per-prompt median |
+| `./serve --spec-depth 3` | 8.72 [5.27–9.63] |
+| `./serve --no-spec` (plain decoding) | 6.83 [6.51–7.13] |
+
+Prompts are read at 30–35 tok/s. Resume works the same way as on Linux: on an agent-style loop over a ~1,950-token
+prompt, later steps read 16–20 tokens and took 4–5 s instead of 51 s.
+
+Why 16 GB: macOS lets the GPU keep only part of memory resident (12 GB of 16 on our M2, and so roughly 5 GB on an 8 GB Mac),
+and the model alone is 6.2 GB, so `install.sh` refuses smaller Macs. `--kv8`, `--kv6`, `--kv5`, `--fl128` and
+`--multi` are features of the CPU engine and are refused on a Mac; for an int8 attention cache there, pass Metal's own:
+`./serve -- -ctk q8_0 -ctv q8_0` (not measured). Intel Macs are not supported.
 
 **Test it** (any of the above):
 
@@ -480,6 +506,9 @@ To keep the server running in the background as a systemd service, see [docs/dep
   and Zen 5. The AVX2 path was measured on Ice Lake server VMs with AVX-512 disabled, and its AVX-VNNI variant was
   checked under an emulator ([CPUs without AVX-512](#cpus-without-avx-512)). The 8 vCPU of our Ice Lake test boxes behave like 8 physical cores; a typical cloud 8 vCPU (AWS / GCP / Azure) is 4 cores, so
   expect lower absolute speed there.
+- **Macs: one chip measured.** Apple Silicon numbers are from an M2 with 16 GB; M1, M3, M4 and the Pro, Max and Ultra
+  chips are untested (more GPU cores and memory bandwidth should be faster). With speculation on, greedy replies matched
+  plain decoding on 8/12 prompts: the GPU's multi-token path rounds slightly differently, so near-ties can flip.
 - **8 GB is the floor:** 4k context by default; above 4k on < 12 GB, `serve` uses plain decoding (above 8k with `--kv8`,
   12k with `--kv6`, 16k with `--kv5`). The compact caches are experimental and were measured on one CPU class.
 - **Speculation changes a reply only at near-ties:** greedy replies are byte-identical to plain decoding on 17/24 of
