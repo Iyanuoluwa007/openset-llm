@@ -37,6 +37,58 @@ Fixed
 - `scripts/smoke-test.sh` timed the completion with `date +%s%3N`, which macOS's `date` does not support; it now uses
   Python's clock.
 
+## 0.3.6 (2026-12-02)
+
+Fixes from contributors. Speed and the model file are unchanged.
+
+Fixed
+
+- Installer: when the model is already at `models/model.gguf`, the free-disk check asks only for the room the engine
+  needs (2 GB), not for the download as well. Before, a prepared model on a small disk was refused (#159).
+- Engine: the attention kernel reads its settings once, safely across threads. Before, workers that used it for the
+  first time at the same moment raced on them (#163, fixes #162). Answers and speed are unchanged.
+
+Thank you to @SuperMarioYL for the installer fix and to @Afloat16 for the engine fix.
+
+## 0.3.5 (2026-11-30)
+
+Fixes from contributors. Speed, the engine and the model file are unchanged.
+
+Fixed
+
+- Installer: a model download that is not a model file (a sign-in or error page sent by a proxy, mirror or captive
+  network) is now refused with a clear message, not installed as the model (#147, fixes #146).
+- `openset-llm update` now updates an install in a custom directory (`OPENSET_LLM_APP`, `OPENSET_LLM_BIN_DIR`) in
+  place. Before, it installed into the default directory (#157, fixes #151). If you installed into a custom
+  directory before this release, run the install command once more with your two variables.
+- Benchmark harness: a reply that contains only the function body is now graded, not discarded by the sanitized
+  grade (#155, fixes #154). The published scores are unchanged.
+- Benchmark harness: the grader no longer keeps a program's whole error output in memory (#153, fixes #152).
+- Benchmark harness: a failed write of a logprob result no longer leaves an incomplete file that every retry skips
+  (#149, fixes #148).
+
+Thank you to @SuperMarioYL for the installer fix and to @Afloat16 for the launcher and benchmark fixes.
+
+## 0.3.4 (2026-11-27)
+
+Install with one command, and a container image on every release. Speed and the model file are unchanged.
+
+Added
+
+- One-command install: `curl -fsSL https://raw.githubusercontent.com/opensetlabs/openset-llm/main/get.sh | bash`.
+  No clone and no compiler: it installs the latest release with its prebuilt engine and adds an `openset-llm`
+  command (`openset-llm`, `openset-llm serve`, `check`, `version`, `update`). A failed install leaves the previous
+  version in place (#141).
+- Container image on every release: publishing a release builds the Dockerfile and pushes
+  `ghcr.io/opensetlabs/openset-llm:<tag>` and `:latest` (#141).
+
+Fixed
+
+- Benchmark harness: when an arm's launcher exits after a failed request, its server children are now stopped before
+  the replacement starts, so two servers no longer overlap or outlive the run (#139, fixes #138).
+
+Thank you to @Afloat16 for the benchmark fix.
+
 ## 0.3.3 (2026-11-27)
 
 Install without a compiler: releases now carry a prebuilt engine.

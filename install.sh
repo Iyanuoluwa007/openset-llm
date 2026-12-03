@@ -23,9 +23,12 @@ HF=${HF_ENDPOINT:-https://huggingface.co}
 BASE_REPO=prism-ml/Ternary-Bonsai-2-27B-gguf;  BASE_FILE=Ternary-Bonsai-2-27B-PTQ1_0.gguf
 MTP_REPO=unsloth/Qwen3.8-27B-GGUF;             MTP_FILE=MTP/mtp-Qwen3.8-27B-Q4_0.gguf
 MIN_RAM_KB=7600000      # an "8 GB" machine reports ~7.6-8.1 GB; the server's resident set is ~7.0 GB
-MIN_DISK_GB=15          # base 6.0 + MTP sidecar 1.4 + grafted model 6.2 at peak, + the build
+MODEL_PEAK_GB=13        # base 6.0 + MTP sidecar 1.4 + grafted model 6.2 at peak (13.6, rounded down);
+                        #   update it with the model: MIN_DISK_GB and the floor below are derived from it
+ENGINE_DISK_GB=2        # what the engine needs on its own: the free-disk floor below
+MIN_DISK_GB=$((MODEL_PEAK_GB + ENGINE_DISK_GB))   # 15: a fresh install's model peak plus the engine
 # Apple Silicon: the model runs on the GPU, in unified memory. Metal lets one process keep only part of RAM resident on
-# the GPU (12 GB of 16 GB on an M2; about 5.3 GB on an 8 GB Mac), and the model needs 6.2 GB, so 16 GB is the minimum.
+# the GPU (12 GB of 16 GB on an M2, so roughly 5 GB on an 8 GB Mac), and the model needs 6.2 GB, so 16 GB is the minimum.
 MIN_RAM_KB_MAC=15000000
 OS=$(uname -s)
 
@@ -131,7 +134,15 @@ fi
 mkdir -p "$PREFIX"/{bin,models}
 free_gb=$(df -Pk "$PREFIX/models/" | awk 'NR==2 {print int($4/1048576)}')
 have_gb=$(du -skL "$PREFIX/models" | awk '{print int($1/1048576)}')   # already-downloaded parts count
-need=$((MIN_DISK_GB - have_gb)); [ "$need" -lt 2 ] && need=2
+# A model file at models/model.gguf means the download and graft below are skipped (the model phase
+# tests the same path); this check does not look inside it, so an existing file that is not a model
+# still fails later, as it did before.
+if [ -f "$PREFIX/models/model.gguf" ]; then
+  need=$ENGINE_DISK_GB   # no download, no graft left: only the engine
+else
+  need=$((MIN_DISK_GB - have_gb))
+fi
+[ "$need" -lt "$ENGINE_DISK_GB" ] && need=$ENGINE_DISK_GB
 [ "$free_gb" -ge "$need" ] || die "need ~${need} GB free disk under $PREFIX (found ${free_gb} GB). Set OPENSET_LLM_HOME to put it elsewhere."
 
 # ---------------------------------------------------------------- tools
@@ -320,6 +331,12 @@ fi
 
 # ---------------------------------------------------------------- model
 M=$PREFIX/models
+# A model starts like one: a GGUF file begins with the magic (the format version follows it). curl's exit status
+# and byte count say nothing about the body; a proxy or a mirror that answers with a sign-in or error page looks
+# like a finished download, and the file it wrote would be published as the model.
+gguf_ok() {   # file
+  [ "$(head -c 4 "$1" 2>/dev/null)" = GGUF ]
+}
 get() {   # repo file dest
   [ -f "$3" ] && return 0
   say "Downloading $1/$2"
@@ -335,6 +352,12 @@ get() {   # repo file dest
     else
       die "the download of $2 failed; run ./install.sh again to resume it"
     fi
+  fi
+  if ! gguf_ok "$3.part"; then
+    rm -f "$3.part"
+    die "$2 is not a GGUF model file: the download from $HF/$1/resolve/main/$2 did not start with a model header.
+       A proxy, a mirror or a captive network can send a web page instead of the file.
+       The partial download was removed; run ./install.sh again to fetch it, or try another network."
   fi
   mv "$3.part" "$3"
 }
