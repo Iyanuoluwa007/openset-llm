@@ -508,6 +508,12 @@ and the model alone is 6.2 GB, so `install.sh` refuses smaller Macs. `--kv8`, `-
 `--multi` are features of the CPU engine and are refused on a Mac; for an int8 attention cache there, pass Metal's own:
 `./serve -- -ctk q8_0 -ctv q8_0` (not measured). Intel Macs are not supported.
 
+**CPU mode (opt-in, experimental).** `./serve --cpu` keeps the GPU out of it and runs the ternary weights on the CPU
+with a NEON kernel. It is about half the speed of the default on the M2: 5.43 tok/s with speculation (median of 6
+prompts) against 10.37 on Metal, and 3.93 against 6.83 for plain decoding. It holds a 6.3 GiB repacked copy of the
+weights in RAM. `--multi`, `--kv8` / `--kv6` / `--kv5` and `--fl128` are refused there too. Details, measurements and limits:
+[docs/mac-cpu-mode.md](docs/mac-cpu-mode.md).
+
 **Test it** (any of the above):
 
 ```sh
@@ -539,6 +545,8 @@ To keep the server running in the background as a systemd service, see [docs/dep
 - **Macs: one chip measured.** Apple Silicon numbers are from an M2 with 16 GB; M1, M3, M4 and the Pro, Max and Ultra
   chips are untested (more GPU cores and memory bandwidth should be faster). With speculation on, greedy replies matched
   plain decoding on 8/12 prompts: the GPU's multi-token path rounds slightly differently, so near-ties can flip.
+  `./serve --cpu` (the NEON kernel) is slower than Metal and was also measured on that M2 only; on ARM Linux the
+  kernel is built but off ([docs/mac-cpu-mode.md](docs/mac-cpu-mode.md)).
 - **8 GB is the floor:** on a machine with less, the installer stops, because the model does not fit: the system
   swaps or kills the server, and no smaller model is supported yet. With 8 GB: 4k context by default; above 4k on < 12 GB, `serve` uses plain decoding (above 8k with `--kv8`,
   12k with `--kv6`, 16k with `--kv5`). The compact caches are experimental and were measured on one CPU class.

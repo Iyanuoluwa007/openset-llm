@@ -21,12 +21,22 @@ Added
   does not load prefix states an older one wrote.
 - `tests/test_macos_paths.py`: the Mac branches of `install.sh --check` and `serve`, run on Linux CI with a fake
   `uname` and `sysctl`.
+- `./serve --cpu` on a Mac (opt-in, experimental): runs on the CPU with a new NEON kernel for the ternary weights
+  (`kernels/ptq1-neon.inc`, 2-bit panels, `SDOT`, bit-exact against a scalar reference in `tests/kernel_neon.c`)
+  instead of the GPU. About half the speed of Metal on an M2: 5.43 tok/s with speculation 2 ahead (median of 6
+  prompts) against 10.37, and 3.93 against 6.83 plain; about 1.4× the fork's own CPU kernel. `--multi`, `--kv8` /
+  `--kv6` / `--kv5` and `--fl128` are refused. The kernel is on by default on macOS only; on ARM Linux it is built but off
+  (`GGML_PTQ1_NEON=1`), because it is not measured there. See `docs/mac-cpu-mode.md`.
 
 Changed
 
 - `install.sh`, `serve` and `start` run under the bash 3.2 that macOS ships (no `;;&`; empty arrays are safe under
   `set -u`).
 - `bench/quick.sh` reports the chip, cores and memory on a Mac.
+- `kernels/ptq1-avx2.inc`: the scheduler (`ptq1a_mul_mat`) moved out of the AVX2 block so the NEON kernel shares it;
+  the x86 kernels are unchanged.
+- `kernels/ptq1-drop.h`: on macOS the source pages of a repacked weight are deactivated (never discarded), so the
+  GGUF copy and the repacked copy do not both stay in RAM. Linux is unchanged.
 - New patches, so the next `./install.sh` rebuilds the engine once. On Linux the engine behaves as before: both
   patches only change macOS and Metal code.
 

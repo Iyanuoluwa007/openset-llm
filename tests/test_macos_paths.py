@@ -113,6 +113,34 @@ class MacosPaths(unittest.TestCase):
             self.assertEqual(result.returncode, 2, args)
             self.assertEqual(result.stdout, '', args)
 
+    def test_serve_cpu_mode_keeps_the_gpu_out_and_drafts_two_ahead(self):
+        out, err = self.served('--cpu')
+        argv = out['argv']
+        self.assertEqual(argv[argv.index('-ngl') + 1], '0')
+        self.assertEqual(argv[argv.index('--device') + 1], 'none')
+        self.assertEqual(argv[argv.index('-t') + 1], '4')   # the performance cores
+        self.assertEqual(argv[argv.index('--spec-draft-n-max') + 1], '2')
+        self.assertIsNone(out['multicol'])   # the Metal kernel switch
+        self.assertIsNone(out['x1'])
+        self.assertIn('NEON', err)
+        self.assertIn('CPU, 2 ahead', err)
+
+    def test_serve_cpu_mode_without_speculation(self):
+        out, err = self.served('--cpu', '--no-spec')
+        self.assertNotIn('--spec-type', out['argv'])
+        self.assertIn('speculation: off', err)
+
+    def test_serve_cpu_mode_refuses_the_avx512_features(self):
+        for args in (('--kv8',), ('--kv6',), ('--kv5',), ('--fl128',), ('--multi', '2')):
+            result = self.serve('--cpu', *args)
+            self.assertEqual(result.returncode, 2, args)
+            self.assertEqual(result.stdout, '', args)
+            self.assertIn('Mac', result.stderr, args)
+
+    def test_serve_default_stays_on_the_gpu(self):
+        out, _ = self.served()
+        self.assertNotIn('--device', out['argv'])
+
     def test_serve_has_no_8_gb_context_warning_on_a_mac(self):
         _, err = self.served('--ctx', '16384')
         self.assertNotIn('8 GB', err)

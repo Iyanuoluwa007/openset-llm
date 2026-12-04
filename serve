@@ -18,21 +18,25 @@
 #   ./serve --kv8                 # EXPERIMENTAL: int8 attention cache: 43 % less cache memory, helps on long prompts; not exact
 #   ./serve --fl128               # EXPERIMENTAL: a faster variant that is not bit-identical
 #   ./serve --spec-adapt          # EXPERIMENTAL: adaptive draft depth (--spec-depth N; default 3, 5 on >= 12 GB RAM)
+#   ./serve --cpu                 # Mac only, opt-in: run on the CPU (NEON kernel) instead of the GPU. Slower than Metal
+#                                 #   (M2: 5.4 tok/s against 10.4 with speculation, 3.9 against 6.8 plain). See docs/mac-cpu-mode.md
 #   ./serve -- <extra llama-server flags>
 #
 # Defaults are the fastest settings. On a Mac (Apple Silicon) the model runs on the GPU (Metal) and speculation drafts
-# 2 tokens ahead; --kv8 / --kv6 / --kv5, --fl128 and --multi are CPU-engine features and are not available there.
+# 2 tokens ahead; --kv8 / --kv6 / --kv5, --fl128 and --multi are x86 CPU-engine features and are not available there,
+# with or without --cpu.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PREFIX=${OPENSET_LLM_HOME:-$HOME/.openset-llm}
 OS=$(uname -s)
 if [ "$OS" = Darwin ]; then
-  # Metal does the matrix work; the CPU threads only run the few ops left on the host: the performance cores suffice
+  # Metal does the matrix work; the CPU threads only run the few ops left on the host: the performance cores suffice.
+  # With --cpu the performance cores are also the right count: adding the efficiency cores is slower (M2: 2.7 vs 4.8 tok/s)
   THREADS=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.ncpu)
 else
   THREADS=$(nproc)
 fi
-HOST=127.0.0.1; PORT=8080; CTX=; SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1
+HOST=127.0.0.1; PORT=8080; CTX=; SPEC=1; SPEC_FORCE=0; X1=1; MULTI=0; THINK=off; EXTRA=(); ADAPT=0; DEPTH=; FL128=0; KV8=0; KVQ=0; RESUME=1; WEBUI=1; CPU=0
 while [ $# -gt 0 ]; do
   # (a separate case, not ;;& fall-through: macOS ships bash 3.2)
   case $1 in --host|--port|--ctx|--threads|--multi|--spec-depth) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;; esac
@@ -49,12 +53,13 @@ while [ $# -gt 0 ]; do
     --spec-adapt) ADAPT=1 ;;
     --spec-depth) DEPTH=$2; shift ;;
     --fl128) FL128=1 ;;
+    --cpu) CPU=1 ;;
     --kv8) KV8=1 ;;
     --kv6|--kv5) [ "$KVQ" = 0 ] || { echo "choose one of --kv8, --kv6, --kv5" >&2; exit 2; }; KVQ=${1#--kv} ;;
     --no-resume) RESUME=0 ;;
     --no-webui) WEBUI=0 ;;
     --) shift; EXTRA=("$@"); break ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (pass llama-server flags after --)" >&2; exit 2 ;;
   esac
   shift
@@ -82,9 +87,20 @@ for numeric_name in PORT THREADS CTX MULTI DEPTH; do
 done
 CKPT=1; RESUME_MODE=full
 if [ "$OS" = Darwin ]; then
-  [ "$KV8" = 1 ] || [ "$KVQ" != 0 ] && { echo "--kv8 / --kv6 / --kv5 are CPU-engine caches; Metal does not read them. Its own int8 cache: ./serve -- -ctk q8_0 -ctv q8_0" >&2; exit 2; }
-  [ "$MULTI" -ge 2 ] && { echo "--multi is not available on a Mac yet (its batching is a CPU-engine feature, not measured on Metal)" >&2; exit 2; }
-  [ "$FL128" = 1 ] && { echo "--fl128 is a CPU-engine kernel; it does nothing on a Mac" >&2; exit 2; }
+  if [ "$CPU" = 1 ]; then
+    # the NEON kernel covers the ternary matmul only; these need the AVX-512 kernels (--kv8 is not measured on ARM)
+    [ "$KV8" = 1 ] || [ "$KVQ" != 0 ] && { echo "--kv8 / --kv6 / --kv5 are not available with --cpu on a Mac (--kv6 / --kv5 need the AVX-512 attention kernel; --kv8 is not measured on ARM)" >&2; exit 2; }
+    [ "$MULTI" -ge 2 ] && { echo "--multi is not available with --cpu on a Mac (its batching needs the AVX-512 VBMI kernels)" >&2; exit 2; }
+    [ "$FL128" = 1 ] && { echo "--fl128 is an AVX-512 kernel; it does nothing on a Mac" >&2; exit 2; }
+    echo "note: --cpu: running on the CPU (NEON kernel), not the GPU. Slower than the default; see docs/mac-cpu-mode.md" >&2
+  else
+    [ "$KV8" = 1 ] || [ "$KVQ" != 0 ] && { echo "--kv8 / --kv6 / --kv5 are CPU-engine caches; Metal does not read them. Its own int8 cache: ./serve -- -ctk q8_0 -ctv q8_0" >&2; exit 2; }
+    [ "$MULTI" -ge 2 ] && { echo "--multi is not available on a Mac yet (its batching is a CPU-engine feature, not measured on Metal)" >&2; exit 2; }
+    [ "$FL128" = 1 ] && { echo "--fl128 is a CPU-engine kernel; it does nothing on a Mac" >&2; exit 2; }
+  fi
+elif [ "$CPU" = 1 ]; then
+  echo "note: --cpu is for Macs (GPU by default); on this system the engine already runs on the CPU" >&2
+  CPU=0
 fi
 if [ "$MULTI" -ge 2 ]; then
   # X2: N streams share each pass over the weights. --ctx is per stream here. Speculation is off (X1/MTP + X2 is untested).
@@ -117,7 +133,10 @@ fi
 args=(-m "$MODEL" -t "$THREADS" -c "$CTX_TOTAL" -ub 256 -np "$NP"
       --cache-ram 0 --ctx-checkpoints "$CKPT"   # the default 8 GiB host prompt cache would OOM an 8 GB box
       --reasoning "$THINK" --host "$HOST" --port "$PORT")
-[ "$OS" = Darwin ] && args+=(-ngl 99)   # every layer on the GPU (Metal)
+if [ "$OS" = Darwin ]; then
+  # every layer on the GPU (Metal), or with --cpu none of them and no GPU device at all (the NEON kernel does the matmul)
+  if [ "$CPU" = 1 ]; then args+=(-ngl 0 --device none); else args+=(-ngl 99); fi
+fi
 [ "$WEBUI" = 0 ] && args+=(--no-webui)
 ALIAS=openset-llm   # the model id the API reports (instead of the model file's path); your own --alias after -- wins
 for a in ${EXTRA[@]+"${EXTRA[@]}"}; do case $a in -a|--alias) ALIAS= ;; esac; done
@@ -152,7 +171,13 @@ fi
 # 1.7x and 4 tokens 2.4x a single token on an M2. Measured 2026-11-28 on an M2 / 16 GB (12 prompts x 128 tokens):
 # plain 6.83 tok/s, drafting 2 ahead 10.37 (1.48x per-prompt median), 3 ahead 8.72. So 2 ahead is the default there.
 # The X1 draft head does not engage on Metal yet, so X1 stays off.
-if [ "$OS" = Darwin ]; then
+# Apple Silicon with --cpu (NEON kernel): a 3-token check costs ~1.9x and a 4-token check ~2.3x a single token (M2,
+# 4 threads). Measured 2026-12-04 through this script (6 prompts x 96 tokens): plain 3.93 tok/s median, drafting
+# 2 ahead 5.43, with replies identical to plain decoding on 6/6. So speculation stays on there, 2 tokens ahead.
+if [ "$OS" = Darwin ] && [ "$CPU" = 1 ]; then
+  [ "$SPEC" = 1 ] && [ -z "$DEPTH" ] && [ "$ADAPT" = 0 ] && DEPTH=2
+  X1=0
+elif [ "$OS" = Darwin ]; then
   if [ "$SPEC" = 1 ]; then
     export GGML_METAL_PTQ1_MULTICOL=${GGML_METAL_PTQ1_MULTICOL:-1}
     [ -z "$DEPTH" ] && [ "$ADAPT" = 0 ] && DEPTH=2
@@ -215,6 +240,7 @@ if [ "$SPEC" = 1 ]; then
   else
     args+=(--spec-type draft-mtp --spec-draft-n-max "${DEPTH:-3}"); SPECNAME="on (lower-memory mode)"
     [ "$OS" = Darwin ] && SPECNAME="on (Metal, $DEPTH ahead)"
+    [ "$CPU" = 1 ] && SPECNAME="on (CPU, ${DEPTH:-3} ahead)"
   fi
   if [ "$X1" = 1 ] && [ "$CTX" -gt 4096 ] && [ "$mem_kb" -lt 12000000 ]; then
     # X1 holds ~0.2 GB more (draft panels + 65k head); at 4k context an 8 GB box keeps ~0.13 GB free, at 8k it would not
