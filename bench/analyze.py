@@ -280,7 +280,7 @@ def ctx():
               f"{fmt(med([r['prefill_tok_s'] for r in ok]), nd=1)} | {f'{da/dn:.2f}' if dn else '–'} | "
               f"{max([r.get('peak_anon_kB', 0) for r in ok] or [0]) // 1024} | "
               f"{min([r.get('min_avail_kB', 1 << 40) for r in ok] or [0]) // 1024 if ok else '–'} | "
-              f"{','.join(sorted({r['status'] for r in x}))} | {rec}/{5 * len(ok)} |")
+              f"{','.join(sorted({r['status'] for r in x}))} | {rec}/{sum(len(r.get('recall', [])) for r in ok)} |")
         OUT.setdefault("ctx", {})[(cls, c, a)] = {"n": len(ok), "dec": med([r["decode_tok_s"] for r in ok]),
                                                  "pre": med([r["prefill_tok_s"] for r in ok]), "acc": da / dn if dn else None}
     print("\nPaired ratios (per box and round), median [min, max]:\n")
